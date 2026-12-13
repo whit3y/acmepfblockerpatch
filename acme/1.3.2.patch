@@ -1,0 +1,607 @@
+From 8cbb406ce6f75868a415058892d54f26c56b0b13 Mon Sep 17 00:00:00 2001
+From: whit3y
+Date: Sun, 13 Dec 2026 11:14:46 -0500
+Subject: [PATCH] ACME 1.3.2: open port 80 above pfBlockerNG during Standalone
+ HTTP validation
+
+---
+ usr/local/pkg/acme/acme.inc | 576 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 575 insertions(+), 1 deletion(-)
+
+diff --git a/usr/local/pkg/acme/acme.inc b/usr/local/pkg/acme/acme.inc
+index efb8bb6..2d7cdf1 100644
+--- a/usr/local/pkg/acme/acme.inc
++++ b/usr/local/pkg/acme/acme.inc
+@@ -4090,6 +4090,569 @@ function get_certificate($name) {
+ 		return $certupdated;
+ 	}
+ 
++	/*
++	 * =====================================================================
++	 * acmepfblockerpatch - https://github.com/whit3y/acmepfblockerpatch
++	 * =====================================================================
++	 *
++	 * Problem this solves:
++	 *   pfBlockerNG blocks whole countries on the WAN. Let's Encrypt
++	 *   validates HTTP-01 challenges from several places around the world
++	 *   (1 primary datacenter + several remote "perspectives", mostly AWS),
++	 *   and it does not publish those IPs. When one of them lands in a
++	 *   blocked country, the "Standalone HTTP server" validation fails.
++	 *
++	 * What this does, every time a certificate is issued or renewed
++	 * (GUI Issue/Renew buttons, the nightly "renewall" cron job, or
++	 * acme_command.sh from the shell - they all go through
++	 * issue_certificate()):
++	 *
++	 *   1. If the certificate has at least one enabled domain that uses
++	 *      "Standalone HTTP server", a temporary pass rule for TCP port 80
++	 *      is loaded into a pf sub-anchor of pfSense's built-in
++	 *      "userrules/*" anchor. That anchor is evaluated right before ALL
++	 *      floating and interface rules, so the rule always sits above
++	 *      pfBlockerNG's rules. One rule per WAN (every interface with an
++	 *      IPv4 gateway), each with its own reply-to so multi-WAN replies
++	 *      leave through the WAN they came in on.
++	 *      config.xml is never touched and the filter is never reloaded.
++	 *   2. acme.sh runs as normal.
++	 *   3. The anchor is flushed (rule removed) - even if acme.sh failed.
++	 *   4. Every connection the temporary rule let in is read back out of
++	 *      /var/log/filter.log (the rule logs, with its own tracker ID).
++	 *      An IP is "confirmed" as a validator when HAProxy's log shows it
++	 *      requesting /.well-known/acme-challenge/ during the same window.
++	 *      Confirmed Let's Encrypt IPs are added to a running list.
++	 *
++	 * Files written (see ACME_PFB_* constants below):
++	 *   /conf/acme_letsencrypt_ips/letsencrypt_ips.txt   - confirmed LE IPs
++	 *   /conf/acme_letsencrypt_ips/validation_history.csv - every hit, every run
++	 *   /var/db/pfblockerng/acme_letsencrypt_ips.txt      - copy of the list in
++	 *       a folder pfBlockerNG accepts as a local feed source
++	 *       (only written if pfBlockerNG is installed)
++	 *
++	 * Safety nets:
++	 *   - The rule is removed in a "finally" block AND by a shutdown
++	 *     function, so it is removed on errors and on PHP fatal errors.
++	 *   - Each run uses its own anchor name (pid + start time). At the start
++	 *     of every run, any leftover anchor from a dead process, or older
++	 *     than ACME_PFB_STALE_SECONDS, is flushed.
++	 * =====================================================================
++	 */
++
++	/* pf parent anchor. pfSense puts 'anchor "userrules/*"' immediately
++	 * before the user (floating + interface) rules in /tmp/rules.debug. */
++	if (!defined('ACME_PFB_ANCHOR_PARENT')) {
++		define('ACME_PFB_ANCHOR_PARENT', 'userrules');
++	}
++	/* Prefix of our sub-anchor names: userrules/acme_http01_<pid>_<time> */
++	if (!defined('ACME_PFB_ANCHOR_PREFIX')) {
++		define('ACME_PFB_ANCHOR_PREFIX', 'acme_http01_');
++	}
++	/* Rule tracker (ridentifier). It shows up in column 4 of filter.log so
++	 * we can find exactly the connections our temporary rule let in.
++	 * Chosen far above pfSense's own trackers (1000000000+) and above the
++	 * timestamp-based trackers given to user rules (~1.7 billion today). */
++	if (!defined('ACME_PFB_TRACKER')) {
++		define('ACME_PFB_TRACKER', 4100000080);
++	}
++	/* Seconds to keep the rule open after acme.sh returns, so late remote
++	 * perspectives are still let in and logged. */
++	if (!defined('ACME_PFB_GRACE_SECONDS')) {
++		define('ACME_PFB_GRACE_SECONDS', 5);
++	}
++	/* Seconds to wait after removing the rule before reading the logs, so
++	 * syslogd has flushed the last lines to disk. */
++	if (!defined('ACME_PFB_LOG_SETTLE_SECONDS')) {
++		define('ACME_PFB_LOG_SETTLE_SECONDS', 2);
++	}
++	/* A leftover anchor older than this is always flushed. acme.sh's
++	 * standalone validation never takes anywhere near this long. */
++	if (!defined('ACME_PFB_STALE_SECONDS')) {
++		define('ACME_PFB_STALE_SECONDS', 1800);
++	}
++	/* Where the IP list and history live. /conf is on disk even when the
++	 * "Use RAM Disks" option is enabled, so the list survives reboots. */
++	if (!defined('ACME_PFB_DATA_DIR')) {
++		define('ACME_PFB_DATA_DIR', '/conf/acme_letsencrypt_ips');
++	}
++	/* pfBlockerNG only accepts local feed files from a few folders, this
++	 * is one of them. */
++	if (!defined('ACME_PFB_PFBLOCKER_COPY')) {
++		define('ACME_PFB_PFBLOCKER_COPY', '/var/db/pfblockerng/acme_letsencrypt_ips.txt');
++	}
++	/* Logs we read back after each run. */
++	if (!defined('ACME_PFB_FILTER_LOG')) {
++		define('ACME_PFB_FILTER_LOG', '/var/log/filter.log');
++	}
++	if (!defined('ACME_PFB_HAPROXY_LOG')) {
++		define('ACME_PFB_HAPROXY_LOG', '/var/log/haproxy.log');
++	}
++	/* Never read more than this many bytes of new log data per log, in case
++	 * something floods the log during the window. */
++	if (!defined('ACME_PFB_MAX_LOG_READ')) {
++		define('ACME_PFB_MAX_LOG_READ', 33554432);
++	}
++
++	/* Echo to the ACME output (GUI / cron) and write to the system log. */
++	function acme_pfb_log($message, $priority = LOG_NOTICE) {
++		echo "[acmepfblockerpatch] {$message}\n";
++		logger($priority, "acmepfblockerpatch: {$message}", LOG_PREFIX_PKG_ACME);
++	}
++
++	/* Does this certificate have at least one ENABLED domain that uses the
++	 * "Standalone HTTP server" method? Only then do we open port 80.
++	 * (Standalone TLS-ALPN uses port 443 and is deliberately not handled.) */
++	function acme_pfb_cert_uses_standalone($certificate) {
++		if (!is_array($certificate) ||
++		    !is_array($certificate['a_domainlist']) ||
++		    !is_array($certificate['a_domainlist']['item'])) {
++			return false;
++		}
++		foreach ($certificate['a_domainlist']['item'] as $domain) {
++			if ($domain['status'] == 'disable') {
++				continue;
++			}
++			if ($domain['method'] == 'standalone') {
++				return true;
++			}
++		}
++		return false;
++	}
++
++	/* Build the list of WANs: every configured, enabled interface that has
++	 * an IPv4 gateway and an IPv4 address. Returns an array of
++	 *   ['friendly' => 'wan', 'descr' => 'WAN', 'if' => 'ice0',
++	 *    'gw' => '148.76.24.1' or '' , 'ip' => '148.76.25.195'] */
++	function acme_pfb_get_wans() {
++		/* Interface and gateway helpers (normally already loaded). */
++		require_once("interfaces.inc");
++		require_once("gwlb.inc");
++		$wans = array();
++		foreach (get_configured_interface_list() as $friendly) {
++			/* Same test pfSense's filter.inc uses before adding reply-to. */
++			if (!interface_has_gateway($friendly)) {
++				continue;
++			}
++			$realif = get_real_interface($friendly);
++			$ip = get_interface_ip($friendly);
++			/* Interface names only ever contain these characters. Anything
++			 * else would end up in a pf rule, so refuse it. */
++			if (empty($realif) || !preg_match('/^[a-zA-Z0-9_.]+$/', $realif)) {
++				continue;
++			}
++			/* IPv4 only (decided for this patch). No IPv4 address, no rule. */
++			if (!is_ipaddrv4($ip)) {
++				continue;
++			}
++			$gw = get_interface_gateway($friendly);
++			$wans[] = array(
++				'friendly' => $friendly,
++				'descr' => convert_friendly_interface_to_friendly_descr($friendly),
++				'if' => $realif,
++				'gw' => is_ipaddrv4($gw) ? $gw : '',
++				'ip' => $ip,
++			);
++		}
++		return $wans;
++	}
++
++	/* The pf rules that go into our anchor, one per WAN. Example:
++	 *   pass in log quick on ice0 reply-to ( ice0 148.76.24.1 ) inet
++	 *     proto tcp from any to (ice0) port 80 ridentifier 4100000080
++	 *     flags S/SA keep state label "acmepfb WAN"
++	 * "to (ice0)" = any address on that interface, kept up to date by pf
++	 * if a DHCP address changes. */
++	function acme_pfb_build_rules($wans) {
++		/* Honor System > Advanced > Firewall & NAT > "Disable reply-to". */
++		$use_replyto = !config_path_enabled('system', 'disablereplyto');
++		$rules = "";
++		foreach ($wans as $wan) {
++			$replyto = "";
++			if ($use_replyto && !empty($wan['gw'])) {
++				$replyto = "reply-to ( {$wan['if']} {$wan['gw']} ) ";
++			}
++			/* Label: letters/digits only from the description, max 63 chars. */
++			$label = substr("acmepfb " . preg_replace('/[^a-zA-Z0-9_.-]/', '', $wan['descr']), 0, 63);
++			$rules .= "pass in log quick on {$wan['if']} {$replyto}inet proto tcp"
++				. " from any to ({$wan['if']}) port 80"
++				. " ridentifier " . ACME_PFB_TRACKER
++				. " flags S/SA keep state label \"{$label}\"\n";
++		}
++		return $rules;
++	}
++
++	/* Flush any of our anchors left behind by a process that died, or that
++	 * are older than ACME_PFB_STALE_SECONDS. Each anchor is named
++	 * acme_http01_<pid>_<unix time>. */
++	function acme_pfb_cleanup_stale() {
++		$output = array();
++		exec("/sbin/pfctl -a " . escapeshellarg(ACME_PFB_ANCHOR_PARENT) . " -s Anchors 2>/dev/null", $output);
++		foreach ($output as $line) {
++			$line = trim($line);
++			$re = '/^' . preg_quote(ACME_PFB_ANCHOR_PARENT . '/' . ACME_PFB_ANCHOR_PREFIX, '/') . '(\d+)_(\d+)$/';
++			if (!preg_match($re, $line, $m)) {
++				continue;
++			}
++			$pid = (int)$m[1];
++			$started = (int)$m[2];
++			/* "kill -0" sends no signal; it only tells us if the pid exists. */
++			$alive = (mwexec("/bin/kill -0 {$pid}", true) == 0);
++			if ($alive && ((time() - $started) < ACME_PFB_STALE_SECONDS)) {
++				/* Another run (e.g. GUI and cron at the same time) is still
++				 * using it. Leave it alone. */
++				continue;
++			}
++			mwexec("/sbin/pfctl -a " . escapeshellarg($line) . " -F rules", true);
++			acme_pfb_log("Removed leftover temporary rule anchor {$line}", LOG_WARNING);
++		}
++	}
++
++	/* Remember where a log file ends right now (inode + size), so after the
++	 * run we can read only the lines written during the run. Reading by byte
++	 * offset avoids parsing syslog timestamps (no year, local time zone). */
++	function acme_pfb_log_mark($path) {
++		clearstatcache(true, $path);
++		$st = @stat($path);
++		if ($st === false) {
++			return array('ino' => 0, 'size' => 0);
++		}
++		return array('ino' => $st['ino'], 'size' => $st['size']);
++	}
++
++	/* Read up to $max bytes of $path starting at byte $offset. */
++	function acme_pfb_read_from($path, $offset, $max) {
++		$fh = @fopen($path, 'r');
++		if ($fh === false) {
++			return "";
++		}
++		fseek($fh, $offset);
++		$data = stream_get_contents($fh, $max);
++		fclose($fh);
++		return ($data === false) ? "" : $data;
++	}
++
++	/* Everything appended to $path since $mark. If the log was rotated
++	 * during the run (new inode, or smaller than before), read the rest of
++	 * the old file (<path>.0, if it is plain text) plus the whole new file. */
++	function acme_pfb_log_read_since($path, $mark) {
++		clearstatcache(true, $path);
++		$st = @stat($path);
++		if ($st === false) {
++			return "";
++		}
++		if (($st['ino'] == $mark['ino']) && ($st['size'] >= $mark['size'])) {
++			return acme_pfb_read_from($path, $mark['size'], ACME_PFB_MAX_LOG_READ);
++		}
++		/* Rotated. Rotated copies may be compressed (.bz2/.gz); we only read
++		 * an uncompressed .0. Worst case we miss a few lines of this run. */
++		$data = "";
++		if (file_exists("{$path}.0")) {
++			$data .= acme_pfb_read_from("{$path}.0", $mark['size'], ACME_PFB_MAX_LOG_READ);
++		}
++		$data .= acme_pfb_read_from($path, 0, ACME_PFB_MAX_LOG_READ);
++		return $data;
++	}
++
++	/* Open port 80 for this certificate run. Returns a context array that
++	 * acme_pfb_close() needs, or null when nothing was opened. */
++	function acme_pfb_open($certificate, $acmeserver) {
++		if (!acme_pfb_cert_uses_standalone($certificate)) {
++			/* No standalone HTTP domains: nothing to do, behave like stock. */
++			return null;
++		}
++
++		/* Tidy up after any earlier run that did not finish cleanly. */
++		acme_pfb_cleanup_stale();
++
++		$wans = acme_pfb_get_wans();
++		if (empty($wans)) {
++			acme_pfb_log("No interface with an IPv4 gateway and address was found; not opening port 80.", LOG_WARNING);
++			return null;
++		}
++
++		$started = time();
++		$anchor = ACME_PFB_ANCHOR_PARENT . '/' . ACME_PFB_ANCHOR_PREFIX . getmypid() . '_' . $started;
++		$rules = acme_pfb_build_rules($wans);
++
++		/* Mark both logs BEFORE the rule goes in, so the first validation
++		 * request can never be missed. */
++		$ctx = array(
++			'anchor' => $anchor,
++			'started' => $started,
++			'wans' => $wans,
++			'filtermark' => acme_pfb_log_mark(ACME_PFB_FILTER_LOG),
++			'haproxymark' => acme_pfb_log_mark(ACME_PFB_HAPROXY_LOG),
++			'closed' => false,
++		);
++
++		/* Load the rules into our sub-anchor. pfctl -f on an anchor only
++		 * replaces that anchor's rules; the main ruleset is not touched. */
++		$tmpfile = tempnam('/tmp', 'acmepfb');
++		file_put_contents($tmpfile, $rules);
++		$out = array();
++		$rc = 0;
++		exec("/sbin/pfctl -a " . escapeshellarg($anchor) . " -f " . escapeshellarg($tmpfile) . " 2>&1", $out, $rc);
++		@unlink($tmpfile);
++		if ($rc != 0) {
++			acme_pfb_log("pfctl could not load the temporary rule (exit {$rc}): " . implode(' ', $out), LOG_ERR);
++			/* Make sure nothing half-loaded stays behind. */
++			mwexec("/sbin/pfctl -a " . escapeshellarg($anchor) . " -F rules", true);
++			return null;
++		}
++
++		$names = array();
++		foreach ($wans as $wan) {
++			$names[] = "{$wan['descr']} ({$wan['if']}" . (empty($wan['gw']) ? "" : ", reply-to {$wan['gw']}") . ")";
++		}
++		acme_pfb_log("Opened TCP port 80 above pfBlockerNG for certificate '{$certificate['name']}' on: " . implode(', ', $names) . ". Anchor: {$anchor}");
++
++		/* Last-resort cleanup if PHP dies before the finally block runs.
++		 * Every open anchor is listed in a global; acme_pfb_close() takes it
++		 * off the list. One shutdown function flushes whatever is left. */
++		$GLOBALS['acme_pfb_open_anchors'][$anchor] = true;
++		if (empty($GLOBALS['acme_pfb_shutdown_registered'])) {
++			$GLOBALS['acme_pfb_shutdown_registered'] = true;
++			register_shutdown_function(function () {
++				foreach (array_keys($GLOBALS['acme_pfb_open_anchors'] ?? array()) as $a) {
++					mwexec("/sbin/pfctl -a " . escapeshellarg($a) . " -F rules", true);
++					unset($GLOBALS['acme_pfb_open_anchors'][$a]);
++				}
++			});
++		}
++
++		return $ctx;
++	}
++
++	/* Close port 80 again and record the IPs that were seen. Called from a
++	 * finally block, so it must never throw. */
++	function acme_pfb_close(&$ctx, $certificate, $acmeserver, $result) {
++		if (!is_array($ctx) || !empty($ctx['closed'])) {
++			return;
++		}
++		try {
++			/* Keep the door open a few more seconds for late perspectives. */
++			sleep(ACME_PFB_GRACE_SECONDS);
++
++			/* Remove the temporary rule. */
++			$out = array();
++			$rc = 0;
++			exec("/sbin/pfctl -a " . escapeshellarg($ctx['anchor']) . " -F rules 2>&1", $out, $rc);
++			$ctx['closed'] = true;
++			unset($GLOBALS['acme_pfb_open_anchors'][$ctx['anchor']]);
++			if ($rc != 0) {
++				acme_pfb_log("pfctl could not flush {$ctx['anchor']} (exit {$rc}): " . implode(' ', $out)
++				    . ". It will be removed at the next ACME run.", LOG_ERR);
++			} else {
++				acme_pfb_log("Closed TCP port 80 (removed {$ctx['anchor']}).");
++			}
++
++			/* Give syslogd a moment, then work out who connected. */
++			sleep(ACME_PFB_LOG_SETTLE_SECONDS);
++			acme_pfb_record_ips($ctx, $certificate, $acmeserver, $result);
++		} catch (\Throwable $e) {
++			/* Never let IP logging break certificate renewal. */
++			if (empty($ctx['closed'])) {
++				mwexec("/sbin/pfctl -a " . escapeshellarg($ctx['anchor']) . " -F rules", true);
++				$ctx['closed'] = true;
++				unset($GLOBALS['acme_pfb_open_anchors'][$ctx['anchor']]);
++			}
++			acme_pfb_log("Error while closing/recording: " . $e->getMessage(), LOG_ERR);
++		}
++	}
++
++	/* Source IPs of connections our temporary rule passed, from filter.log.
++	 * filterlog CSV columns (after "filterlog[pid]: "):
++	 *   0 rule#, 1 sub-rule#, 2 anchor, 3 tracker, 4 interface, 5 reason,
++	 *   6 action, 7 direction, 8 IP version, ... 16 protocol name, 18 source,
++	 *   19 destination, 20 source port, 21 destination port
++	 * Returns array ip => array of interfaces it came in on. */
++	function acme_pfb_parse_filter_log($data) {
++		$hits = array();
++		foreach (explode("\n", $data) as $line) {
++			$pos = strpos($line, 'filterlog[');
++			if ($pos === false) {
++				continue;
++			}
++			$pos = strpos($line, ': ', $pos);
++			if ($pos === false) {
++				continue;
++			}
++			$f = explode(',', substr($line, $pos + 2));
++			if (count($f) < 22) {
++				continue;
++			}
++			/* Ours: our tracker, or (belt and braces) our anchor name. */
++			$ours = ($f[3] == (string)ACME_PFB_TRACKER) ||
++			    (strpos($f[2], ACME_PFB_ANCHOR_PREFIX) !== false);
++			if (!$ours || $f[6] != 'pass' || $f[8] != '4' || $f[16] != 'tcp') {
++				continue;
++			}
++			$src = $f[18];
++			if (!is_ipaddrv4($src)) {
++				continue;
++			}
++			$hits[$src][$f[4]] = true;
++		}
++		return $hits;
++	}
++
++	/* From haproxy.log: which IPs asked for /.well-known/acme-challenge/ ?
++	 * Needs "Detailed logging" (option httplog) on the HAProxy frontend
++	 * that listens on port 80, and "Don't log normal" turned OFF there,
++	 * otherwise successful requests and their paths are not logged.
++	 * Detailed lines look like:
++	 *   haproxy[123]: 1.2.3.4:5678 [13/Dec/2026:11:04:17.868] http-edge ...
++	 *     "GET /.well-known/acme-challenge/TOKEN HTTP/1.1"
++	 * Returns array('confirmed' => ip => true, 'detailed_lines' => n). */
++	function acme_pfb_parse_haproxy_log($data) {
++		$confirmed = array();
++		$detailed = 0;
++		foreach (explode("\n", $data) as $line) {
++			if (!preg_match('/haproxy\[\d+\]:\s+(\d{1,3}(?:\.\d{1,3}){3}):\d+\s+\[/', $line, $m)) {
++				continue;
++			}
++			$detailed++;
++			if (strpos($line, '/.well-known/acme-challenge/') !== false && is_ipaddrv4($m[1])) {
++				$confirmed[$m[1]] = true;
++			}
++		}
++		return array('confirmed' => $confirmed, 'detailed_lines' => $detailed);
++	}
++
++	/* Which pfBlockerNG tables (pfB_*) contain this IP right now? Tells you
++	 * which list would have blocked the validator without this patch. */
++	function acme_pfb_tables_for_ip($ip, $tables) {
++		$found = array();
++		foreach ($tables as $table) {
++			/* "pfctl -T test" exits 0 when the address is in the table. */
++			if (mwexec("/sbin/pfctl -t " . escapeshellarg($table) . " -T test " . escapeshellarg($ip), true) == 0) {
++				$found[] = $table;
++			}
++		}
++		return $found;
++	}
++
++	/* Write the run's results: history CSV + the confirmed Let's Encrypt
++	 * list (+ a copy for pfBlockerNG). */
++	function acme_pfb_record_ips($ctx, $certificate, $acmeserver, $result) {
++		$filterdata = acme_pfb_log_read_since(ACME_PFB_FILTER_LOG, $ctx['filtermark']);
++		$haproxydata = acme_pfb_log_read_since(ACME_PFB_HAPROXY_LOG, $ctx['haproxymark']);
++		$hits = acme_pfb_parse_filter_log($filterdata);
++		$hap = acme_pfb_parse_haproxy_log($haproxydata);
++		$confirmed = $hap['confirmed'];
++
++		/* Everyone who reached us during the window. An IP HAProxy saw ask
++		 * for the challenge is included even if filter.log missed it. */
++		$all = $hits;
++		foreach (array_keys($confirmed) as $ip) {
++			if (!isset($all[$ip])) {
++				$all[$ip] = array('?' => true);
++			}
++		}
++
++		$is_le = (stripos($acmeserver, 'letsencrypt') !== false);
++		$ok = $result ? 'ok' : 'failed';
++
++		if (empty($all)) {
++			/* Normal when Let's Encrypt still has a valid authorization for
++			 * the domain(s) cached (up to ~30 days): it skips validation. */
++			acme_pfb_log("No connections on port 80 during this run ({$ok}). If the CA reused a cached authorization, that is expected.");
++			return;
++		}
++
++		if (($hap['detailed_lines'] == 0) && !empty($hits)) {
++			acme_pfb_log("HAProxy wrote no detailed (httplog) lines during the run, so no IP could be confirmed. "
++			    . "Enable 'Detailed logging' and disable 'Don't log normal' on the HAProxy frontend that listens on port 80.", LOG_WARNING);
++		}
++
++		/* pfBlockerNG tables currently loaded in pf, e.g. pfB_Europe_v4. */
++		$tables = array();
++		$out = array();
++		exec("/sbin/pfctl -s Tables 2>/dev/null", $out);
++		foreach ($out as $t) {
++			$t = trim($t);
++			if (strpos($t, 'pfB_') === 0) {
++				$tables[] = $t;
++			}
++		}
++
++		if (!is_dir(ACME_PFB_DATA_DIR)) {
++			@mkdir(ACME_PFB_DATA_DIR, 0755, true);
++		}
++
++		/* History: one line per IP per run, confirmed or not. */
++		$histfile = ACME_PFB_DATA_DIR . '/validation_history.csv';
++		$hist = "";
++		if (!file_exists($histfile)) {
++			$hist .= "time_utc,certificate,ca,result,interfaces,ip,status,pfblocker_tables\n";
++		}
++		$now = gmdate('Y-m-d\TH:i:s\Z');
++		$certname = str_replace(array(',', "\n", "\r"), ' ', $certificate['name']);
++		$ca = str_replace(array(',', "\n", "\r"), ' ', $acmeserver);
++		$nconf = 0;
++		$blocked_note = array();
++		foreach ($all as $ip => $ifs) {
++			$status = isset($confirmed[$ip]) ? 'confirmed' : 'unconfirmed';
++			if ($status == 'confirmed') {
++				$nconf++;
++			}
++			$found = acme_pfb_tables_for_ip($ip, $tables);
++			if (($status == 'confirmed') && !empty($found)) {
++				$blocked_note[] = "{$ip} (" . implode(' ', $found) . ")";
++			}
++			$hist .= "{$now},{$certname},{$ca},{$ok}," . implode(' ', array_keys($ifs))
++			    . ",{$ip},{$status}," . implode(' ', $found) . "\n";
++		}
++		file_put_contents($histfile, $hist, FILE_APPEND | LOCK_EX);
++
++		$summary = count($all) . " IP(s) connected to port 80 during the run, {$nconf} confirmed as validators by HAProxy.";
++		if (!empty($blocked_note)) {
++			$summary .= " Confirmed validators that are in pfBlockerNG tables: " . implode(', ', $blocked_note) . ".";
++		}
++		acme_pfb_log($summary);
++
++		/* Only Let's Encrypt validators go into the Let's Encrypt list.
++		 * Other CAs (ZeroSSL, Buypass, ...) still get the port opened and
++		 * are recorded in the history, with their CA name. */
++		if (!$is_le || empty($confirmed)) {
++			return;
++		}
++
++		$listfile = ACME_PFB_DATA_DIR . '/letsencrypt_ips.txt';
++		$list = array();
++		if (file_exists($listfile)) {
++			foreach (file($listfile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) as $l) {
++				$l = trim($l);
++				if (is_ipaddrv4($l)) {
++					$list[$l] = true;
++				}
++			}
++		}
++		$before = count($list);
++		foreach (array_keys($confirmed) as $ip) {
++			$list[$ip] = true;
++		}
++		$ips = array_keys($list);
++		/* Numeric sort so 3.1.x comes before 23.x (64-bit PHP: ip2long is never negative) */
++		usort($ips, function ($a, $b) {
++			return ip2long($a) <=> ip2long($b);
++		});
++		/* '#' lines are comments; pfBlockerNG skips them. */
++		$text = "# Let's Encrypt HTTP-01 validation source IPs seen on this firewall\n"
++		    . "# Written by acmepfblockerpatch. Confirmed by HAProxy (requested /.well-known/acme-challenge/).\n"
++		    . "# Updated: {$now}  Count: " . count($ips) . "\n"
++		    . implode("\n", $ips) . "\n";
++		file_put_contents($listfile, $text, LOCK_EX);
++		/* Copy into a folder pfBlockerNG allows as a local source. */
++		if (is_dir(dirname(ACME_PFB_PFBLOCKER_COPY))) {
++			@file_put_contents(ACME_PFB_PFBLOCKER_COPY, $text, LOCK_EX);
++		}
++		$added = count($ips) - $before;
++		acme_pfb_log("Let's Encrypt IP list: {$added} new, " . count($ips) . " total ({$listfile}).");
++	}
++	/* ===================== end acmepfblockerpatch ======================= */
++
+ 	function issue_certificate($id, $force = false, $renew = false) {
+ 		require_once("certs.inc");
+ 		$result = true;
+@@ -4216,7 +4779,18 @@ function get_certificate($name) {
+ 			$acmesh->preferredchain = $certificate['preferredchain'];
+ 			$acmesh->addressfamily = $certificate['addressfamily'];
+ 			$acmesh->certprofile = $certificate['certprofile'];
+-			$result = $acmesh->signCertificate($action, $accountkey, $certificatepsk, $domainstosign, $envvariables, $eabkid, $eabhmac);
++			/* acmepfblockerpatch: if this certificate uses "Standalone HTTP server",
++			 * open TCP port 80 above pfBlockerNG for the length of the acme.sh run,
++			 * then close it again (finally = also on errors) and log who connected. */
++			$pfbctx = acme_pfb_open($certificate, $acmeserver);
++			/* Assume failure until signCertificate() returns, so the history file
++			 * says "failed" if acme.sh throws. It is overwritten on return. */
++			$result = false;
++			try {
++				$result = $acmesh->signCertificate($action, $accountkey, $certificatepsk, $domainstosign, $envvariables, $eabkid, $eabhmac);
++			} finally {
++				acme_pfb_close($pfbctx, $certificate, $acmeserver, $result);
++			}
+ 		}
+ 		return $result;
+ 	}
+-- 
+2.43.0
+
